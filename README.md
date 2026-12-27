@@ -24,7 +24,7 @@ Agents don't perceive the world through a single lens. `flux-perception` models 
 | **Confidence Threshold** | Ignores sensors below a minimum confidence floor |
 | **Agreement Metric** | `agreement()` returns 0.0–1.0 indicating how aligned sensors are |
 | **Variance Tracking** | Reports spread/confidence of the fused signal |
-| **History** | Tracks recent fused signals for trend analysis |
+| **History** | `record()` reads and keeps the last 1000 fused signals for `history()` |
 
 ## Quick Start
 
@@ -42,7 +42,7 @@ engine.update(1, 42.0, 0.95, 100);
 engine.update(2, 44.0, 0.70, 100);
 
 // Read fused signal
-let fused = engine.read();
+let fused = engine.record(); // read() does the same without keeping it
 println!("Value: {:.1}, Confidence: {:.2}", fused.value, fused.confidence);
 println!("Agreement: {:.2}", engine.agreement());
 
@@ -68,4 +68,4 @@ cargo test
 
 ## License
 
-Part of the [SuperInstance](https://github.com/SuperInstance) FLUX fleet.
+MIT. Part of the [SuperInstance](https://github.com/SuperInstance) FLUX fleet.

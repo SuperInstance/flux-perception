@@ -18,6 +18,8 @@ pub struct FusedSignal {
     pub timestamp: u64,
 }
 
+const HISTORY_LIMIT: usize = 1000;
+
 pub struct Engine {
     sensors: Vec<Sensor>,
     history: Vec<FusedSignal>,
@@ -33,7 +35,11 @@ impl Engine {
         }
     }
 
-    pub fn add_sensor(&mut self, id: u8, weight: f64, bias: f64) {
+    /// Returns false, and adds nothing, when the id is already in use.
+    pub fn add_sensor(&mut self, id: u8, weight: f64, bias: f64) -> bool {
+        if self.find_sensor(id).is_some() {
+            return false;
+        }
         self.sensors.push(Sensor {
             id,
             value: 0.0,
@@ -43,30 +49,46 @@ impl Engine {
             timestamp: 0,
             active: true,
         });
+        true
     }
 
     pub fn find_sensor(&self, id: u8) -> Option<&Sensor> {
         self.sensors.iter().find(|s| s.id == id)
     }
 
-    pub fn update(&mut self, sensor_id: u8, value: f64, confidence: f64, now: u64) {
-        if let Some(sensor) = self
+    /// Stores a reading. The value must be finite and the confidence in 0..=1.
+    /// Otherwise this returns false and the sensor is left out of the fusion
+    /// until its next good reading. Also false for an unknown or inactive id.
+    pub fn update(&mut self, sensor_id: u8, value: f64, confidence: f64, now: u64) -> bool {
+        let Some(sensor) = self
             .sensors
             .iter_mut()
             .find(|s| s.id == sensor_id && s.active)
-        {
-            sensor.value = value;
-            sensor.confidence = confidence;
-            sensor.timestamp = now;
-        }
+        else {
+            return false;
+        };
+        let good = value.is_finite() && (0.0..=1.0).contains(&confidence);
+        sensor.value = value;
+        sensor.confidence = if good { confidence } else { 0.0 };
+        sensor.timestamp = now;
+        good
     }
 
-    pub fn read(&self) -> FusedSignal {
-        let active: Vec<&Sensor> = self
-            .sensors
+    /// Sensors that take part: active, confident enough, with a positive finite
+    /// weight and a finite corrected value.
+    fn usable(&self) -> Vec<&Sensor> {
+        self.sensors
             .iter()
             .filter(|s| s.active && s.confidence > self.threshold)
-            .collect();
+            .filter(|s| s.weight > 0.0 && s.weight.is_finite())
+            .filter(|s| (s.value + s.bias).is_finite())
+            .collect()
+    }
+
+    /// The fused signal. With no usable sensor, `source_count` is 0 and
+    /// `value` is a placeholder 0.0, not a measurement.
+    pub fn read(&self) -> FusedSignal {
+        let active = self.usable();
 
         if active.is_empty() {
             let ts = self.sensors.iter().map(|s| s.timestamp).max().unwrap_or(0);
@@ -79,56 +101,66 @@ impl Engine {
             };
         }
 
-        let adjusted: Vec<f64> = active.iter().map(|s| s.value + s.bias).collect();
-        let weights: Vec<f64> = active.iter().map(|s| s.confidence * s.weight).collect();
+        // Scale by the largest weight so that the sums cannot overflow.
+        let largest = active.iter().map(|s| s.weight).fold(0.0, f64::max);
+        let scaled: Vec<f64> = active.iter().map(|s| s.weight / largest).collect();
+        let weights: Vec<f64> = active
+            .iter()
+            .zip(&scaled)
+            .map(|(s, w)| s.confidence * w)
+            .collect();
         let w_sum: f64 = weights.iter().sum();
+        let adjusted: Vec<f64> = active.iter().map(|s| s.value + s.bias).collect();
 
         let value: f64 = adjusted
             .iter()
-            .zip(weights.iter())
-            .map(|(v, w)| v * w)
-            .sum::<f64>()
-            / w_sum;
-
-        let mean = adjusted
+            .zip(&weights)
+            .map(|(v, w)| v * (w / w_sum))
+            .sum();
+        let variance: f64 = adjusted
             .iter()
-            .zip(weights.iter())
-            .map(|(v, w)| v * w)
-            .sum::<f64>()
-            / w_sum;
-        let variance = adjusted
-            .iter()
-            .zip(weights.iter())
-            .map(|(v, w)| w * (v - mean).powi(2))
-            .sum::<f64>()
-            / w_sum;
-        let confidence = weights.iter().sum::<f64>() / weights.len() as f64;
+            .zip(&weights)
+            .map(|(v, w)| (w / w_sum) * (v - value).powi(2))
+            .sum();
+        // Weighted mean of the confidences, so it stays in 0..=1.
+        let confidence = w_sum / scaled.iter().sum::<f64>();
         let timestamp = active.iter().map(|s| s.timestamp).max().unwrap_or(0);
 
         FusedSignal {
             value,
             confidence,
             variance,
-            source_count: active.len() as u8,
+            source_count: active.len().min(u8::MAX as usize) as u8,
             timestamp,
         }
+    }
+
+    /// `read`, and keep the result for `history`. The last 1000 are kept.
+    /// A result with no sources is not kept.
+    pub fn record(&mut self) -> FusedSignal {
+        let signal = self.read();
+        if signal.source_count > 0 {
+            if self.history.len() >= HISTORY_LIMIT {
+                self.history.remove(0);
+            }
+            self.history.push(signal.clone());
+        }
+        signal
     }
 
     pub fn history(&self, n: usize) -> Vec<&FusedSignal> {
         self.history.iter().rev().take(n).collect()
     }
 
+    /// 1.0 when the usable sensors give the same value (or there is only one),
+    /// towards 0.0 as they spread. NaN, meaning not known, with none.
     pub fn agreement(&self) -> f64 {
-        let active: Vec<&Sensor> = self
-            .sensors
-            .iter()
-            .filter(|s| s.active && s.confidence > self.threshold)
-            .collect();
-        if active.len() < 2 {
-            return 1.0;
+        let adjusted: Vec<f64> = self.usable().iter().map(|s| s.value + s.bias).collect();
+        if adjusted.is_empty() {
+            return f64::NAN;
         }
-        let adjusted: Vec<f64> = active.iter().map(|s| s.value + s.bias).collect();
-        let mean = adjusted.iter().sum::<f64>() / adjusted.len() as f64;
+        let n = adjusted.len() as f64;
+        let mean: f64 = adjusted.iter().map(|v| v / n).sum();
         let range = adjusted.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b))
             - adjusted.iter().fold(f64::INFINITY, |a, &b| a.min(b));
         if range == 0.0 {
@@ -439,7 +471,7 @@ mod tests {
         e.deactivate(1);
         e.deactivate(2);
         e.deactivate(3);
-        assert_eq!(e.agreement(), 1.0); // no active sensors -> 1.0
+        assert!(e.agreement().is_nan()); // no sources: not known
     }
 
     #[test]
