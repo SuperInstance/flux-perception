@@ -1,4 +1,7 @@
 [package]
+readme = "README.md"
+documentation = "https://docs.rs/flux-perception"
+repository = "https://github.com/SuperInstance/flux-perception"
 name = "flux-perception"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"

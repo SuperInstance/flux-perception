@@ -1,3 +1,4 @@
+#![doc = include_str!("../README.md")]
 #[derive(Clone, Debug)]
 pub struct Sensor {
     pub id: u8,
@@ -297,8 +298,8 @@ mod tests {
     #[test]
     fn test_calibrate() {
         let mut e = make_engine();
-        e.calibrate(1, 3.14);
-        assert!((e.find_sensor(1).unwrap().bias - 3.14).abs() < 1e-9);
+        e.calibrate(1, 3.1);
+        assert!((e.find_sensor(1).unwrap().bias - 3.1).abs() < 1e-9);
     }
 
     #[test]
@@ -361,7 +362,7 @@ mod tests {
     #[test]
     fn test_calibrate_nonexistent() {
         let mut e = make_engine();
-        e.calibrate(99, 3.14); // should not panic
+        e.calibrate(99, 3.1); // should not panic
     }
 
     #[test]
