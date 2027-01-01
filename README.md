@@ -10,9 +10,35 @@ It is **not** a general-purpose statistics or machine learning library. It is **
 
 Prior-art check (2026-12-27, crates.io API): a `sensor-fusion` crate exists on crates.io; its feature set was not audited for this note, so no feature comparison is claimed.
 
+## Corrections in the 0.2 line
+
+The 0.2.0 line changes six behaviours; each is pinned by a test in
+`tests/repair.rs`:
+
+1. **Sensors that cannot contribute are left out of the fusion.** A sensor
+   with a zero, negative or non-finite weight, or with a non-finite
+   corrected value, is excluded from the fusion. Before, a zero weight made
+   the weights sum to zero and the fused value came out NaN, and a NaN
+   reading poisoned the whole signal.
+2. **`confidence` is the weighted mean of the sensor confidences.** It was
+   `sum(confidence * weight) / count`, which shrank as the weights grew and
+   could exceed 1. It is now a weighted mean of the confidences, so it
+   stays in `0..=1` and does not fall when a sensor is given more weight.
+3. **`agreement()` is NaN when no sensor is usable.** It was 1.0 — full
+   agreement — when there was nothing to agree about. NaN means "not known".
+4. **`record()` fills `history()`.** `history()` was always empty, because
+   nothing ever pushed to it. `record()` reads and keeps the fused signal;
+   the last 1000 are kept, and a result with no sources is not kept.
+5. **`update()` and `add_sensor()` answer `bool`.** `update()` refuses a
+   non-finite value or a confidence outside `0..=1` and returns false;
+   `add_sensor()` refuses a second sensor with the same id.
+6. **The fusion is scaled before it is summed.** The weights are divided by
+   the largest weight first, so the sums cannot overflow. The result is the
+   same number, but it no longer overflows on extreme weights.
+
 ## Theory
 
-Let $ S = \{s_1, s_2, \ldots, s_n\} $ be a set of active sensors, each with:
+Let $ S = \{s_1, s_2, \ldots, s_n\} $ be the set of sensors, each with:
 - `id`: unique identifier
 - `value`: raw sensor reading
 - `confidence`: [0, 1] measure of reliability
@@ -21,47 +47,61 @@ Let $ S = \{s_1, s_2, \ldots, s_n\} $ be a set of active sensors, each with:
 - `timestamp`: time of reading
 - `active`: boolean flag
 
-Let $ \mathcal{A} \subseteq S $ be the subset of sensors with `confidence > threshold`.
+Let $ \mathcal{U} \subseteq S $ be the subset of sensors that take part: active, with
+`confidence > threshold`, with a positive finite `weight`, and with a finite
+`value + bias`. A sensor that fails any of those tests is left out of the
+fusion rather than allowed to spoil it.
+
+Write $ w_s = s.weight / \max_{s' \in \mathcal{U}} s.weight $, the weight scaled by
+the largest weight. The common factor cancels in every ratio below, so this
+is the same number as the unscaled formula, but the sums cannot overflow.
 
 The fused signal $ F $ is defined as:
 
 $$
-F.value = \frac{\sum_{s \in \mathcal{A}} (s.value + s.bias) \cdot s.confidence \cdot s.weight}{\sum_{s \in \mathcal{A}} s.confidence \cdot s.weight}
+F.value = \frac{\sum_{s \in \mathcal{U}} (s.value + s.bias) \cdot s.confidence \cdot w_s}{\sum_{s \in \mathcal{U}} s.confidence \cdot w_s}
 $$
 
 $$
-F.variance = \frac{\sum_{s \in \mathcal{A}} s.confidence \cdot s.weight \cdot (s.value + s.bias - F.value)^2}{\sum_{s \in \mathcal{A}} s.confidence \cdot s.weight}
+F.variance = \frac{\sum_{s \in \mathcal{U}} s.confidence \cdot w_s \cdot (s.value + s.bias - F.value)^2}{\sum_{s \in \mathcal{U}} s.confidence \cdot w_s}
 $$
 
 $$
-F.confidence = \frac{\sum_{s \in \mathcal{A}} s.confidence \cdot s.weight}{|\mathcal{A}|}
+F.confidence = \frac{\sum_{s \in \mathcal{U}} s.confidence \cdot w_s}{\sum_{s \in \mathcal{U}} w_s}
+$$
+
+$F.confidence$ is the weighted mean of the sensor confidences: it lies in
+`0..=1`, and it does not shrink when a sensor is given more weight.
+
+$$
+F.timestamp = \max_{s \in \mathcal{U}} s.timestamp
 $$
 
 $$
-F.timestamp = \max_{s \in \mathcal{A}} s.timestamp
+F.source_count = |\mathcal{U}|
 $$
 
-$$
-F.source_count = |\mathcal{A}|
-$$
-
-If $ \mathcal{A} = \emptyset $, then:
+If $ \mathcal{U} = \emptyset $, then:
 - $ F.value = 0.0 $
 - $ F.confidence = 0.0 $
 - $ F.variance = \infty $
 - $ F.source_count = 0 $
 
-The agreement metric $ A $ is defined as:
+The agreement metric $ A $ is defined over the corrected values
+$ s.value + s.bias $:
 
 $$
-A = \frac{1}{1 + \frac{\max(\mathcal{A}) - \min(\mathcal{A})}{\max(1, |\text{mean}(\mathcal{A})|)}}
+A = \frac{1}{1 + \frac{\max(\mathcal{U}) - \min(\mathcal{U})}{\max(1, |\text{mean}(\mathcal{U})|)}}
 $$
 
-If $ |\mathcal{A}| < 2 $, then $ A = 1.0 $.
+If $ \mathcal{U} = \emptyset $, then $ A $ is NaN: there is nothing to agree
+about, so agreement is not known. If the usable sensors all give the same
+value the range is 0 and $ A = 1.0 $.
 
 **Proved**: All formulas match the code exactly.  
-**Tested-on-sweep**: Variance, agreement, weighted average.  
-**Believed**: No overflow or underflow in typical use cases.
+**Tested-on-sweep**: Variance, agreement, weighted average, confidence.  
+**Believed**: No overflow or underflow in typical use cases; the weights are
+scaled by the largest weight, so the sums cannot overflow.
 
 ## Worked examples
 
@@ -102,10 +142,33 @@ let fused = engine.read();
 assert_eq!(fused.value, 17.5);
 ```
 
+```text
+use flux_perception::Engine;
+
+let mut engine = Engine::new(0.1); // confidence threshold
+
+// Add sensors with different weights
+engine.add_sensor(1, 1.0, 0.0);  // high-weight primary
+engine.add_sensor(2, 0.5, 0.0);  // lower-weight secondary
+
+// Feed readings
+engine.update(1, 42.0, 0.95, 100);
+engine.update(2, 44.0, 0.70, 100);
+
+// Read fused signal
+let fused = engine.record(); // read() does the same without keeping it
+println!("Value: {:.1}, Confidence: {:.2}", fused.value, fused.confidence);
+println!("Agreement: {:.2}", engine.agreement());
+
+// Calibrate a sensor
+engine.calibrate(2, -2.0); // correct systematic bias
+engine.deactivate(1);       // ignore a faulty sensor
+```
+
 ## API guide
 
 ```toml
-flux-perception = "0.1"
+flux-perception = "0.2"
 ```
 
 ### `Engine`
@@ -119,10 +182,11 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(threshold: f64) -> Self;
-    pub fn add_sensor(&mut self, id: u8, weight: f64, bias: f64);
+    pub fn add_sensor(&mut self, id: u8, weight: f64, bias: f64) -> bool;
     pub fn find_sensor(&self, id: u8) -> Option<&Sensor>;
-    pub fn update(&mut self, sensor_id: u8, value: f64, confidence: f64, now: u64);
+    pub fn update(&mut self, sensor_id: u8, value: f64, confidence: f64, now: u64) -> bool;
     pub fn read(&self) -> FusedSignal;
+    pub fn record(&mut self) -> FusedSignal;
     pub fn history(&self, n: usize) -> Vec<&FusedSignal>;
     pub fn agreement(&self) -> f64;
     pub fn deactivate(&mut self, id: u8);
@@ -156,9 +220,13 @@ pub struct FusedSignal {
 }
 ```
 
-**Cost**: `read()` and `agreement()` are O(n) in active sensors.  
-**Failure mode**: Panics on invalid sensor IDs in `deactivate`/`calibrate`.  
-**NaN handling**: No NaN propagation; values are clamped to valid range.
+**Cost**: `read()` and `agreement()` are O(n) in sensors.  
+**Failure mode**: `update()` and `add_sensor()` answer `bool`; a refused
+reading leaves the sensor out of the fusion until its next good reading.
+`deactivate` and `calibrate` ignore an id that is not in the engine.  
+**NaN handling**: A non-finite reading is refused by `update()` and kept out
+of the fusion; `agreement()` is NaN when there is no usable sensor, meaning
+"not known" rather than "in perfect agreement".
 
 ## Honest limitations
 
@@ -199,9 +267,8 @@ It is a dependency of:
 
 ## Help improve / expand
 
-- File a bug for incorrect variance calculation in `read()` when all sensors have same value.
-- Add invariant test for `agreement()` when all sensors are deactivated.
-- Add test for `read()` with `NaN` inputs in `value` or `confidence`.
+- Add invariant test for `update()` with a confidence outside `0..=1`.
 - Add test for `update()` with `timestamp` overflow.
 - Add test for `calibrate()` with `bias` outside normal range.
 - Add test for `deactivate()` with `id` not in sensors.
+- Add test for the 1000-entry `history()` limit.
