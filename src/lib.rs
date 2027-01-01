@@ -1,3 +1,4 @@
+#![doc = include_str!("../README.md")]
 #[derive(Clone, Debug)]
 pub struct Sensor {
     pub id: u8,

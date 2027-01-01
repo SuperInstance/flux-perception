@@ -1,8 +1,10 @@
 [package]
+readme = "README.md"
+documentation = "https://docs.rs/flux-perception"
+repository = "https://github.com/SuperInstance/flux-perception"
 name = "flux-perception"
 version = "0.2.0"
 license = "MIT"
 exclude = ["for-fleet/"]
 edition = "2021"
 description = "Confidence-weighted fusion of sensor readings for FLUX agents"
-repository = "https://github.com/SuperInstance/flux-perception"
