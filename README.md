@@ -2,6 +2,44 @@
 
 > Confidence-weighted sensor fusion engine for multi-source signal aggregation.
 
+Several sensors measure the same thing and disagree a little. This crate combines them
+into one value, trusting the better ones more, and tells you how well they agree.
+
+## Quick start
+
+```toml
+[dependencies]
+flux-perception = "0.2"
+```
+
+```rust
+use flux_perception::Engine;
+
+// Ignore any reading with a confidence of 0.2 or less.
+let mut engine = Engine::new(0.2);
+// id, weight, correction added to every reading
+engine.add_sensor(1, 2.0, 0.0); // the good depth sounder counts double
+engine.add_sensor(2, 1.0, -0.5); // this one reads half a metre too deep
+
+// id, value, confidence from 0 to 1, time
+assert!(engine.update(1, 4.0, 1.0, 100));
+assert!(engine.update(2, 5.1, 1.0, 100)); // counts as 4.6
+
+let depth = engine.read();
+assert!((depth.value - 4.2).abs() < 1e-9); // (4.0 * 2 + 4.6 * 1) / 3
+assert_eq!(depth.source_count, 2);
+
+// A bad reading is refused, and that sensor sits out until its next good one.
+assert!(!engine.update(2, f64::NAN, 1.0, 101));
+assert_eq!(engine.read().source_count, 1);
+```
+
+Check `source_count` before you use `value`: with no usable sensor it is 0, and `value` is
+only a placeholder. Times are kept but never checked, so an old reading keeps counting.
+[newest-only](https://github.com/SuperInstance/newest-only) can drop old ones first.
+
+`cargo run --example three_sounders` shows a sensor drifting away from two others.
+
 ## Why it exists
 
 `flux-perception` is a Rust crate implementing a **sensor fusion engine** — it takes readings from multiple sensors, each with their own weight, bias, and confidence, and produces a single `FusedSignal` representing the best estimate of reality.
@@ -105,7 +143,7 @@ scaled by the largest weight, so the sums cannot overflow.
 
 ## Worked examples
 
-```text
+```rust
 use flux_perception::Engine;
 
 let mut engine = Engine::new(0.1);
@@ -118,7 +156,7 @@ assert_eq!(fused.value, 15.0);
 assert_eq!(fused.source_count, 2);
 ```
 
-```text
+```rust
 use flux_perception::Engine;
 
 let mut engine = Engine::new(0.1);
@@ -130,7 +168,7 @@ let fused = engine.read();
 assert_eq!(fused.value, 13.0);
 ```
 
-```text
+```rust
 use flux_perception::Engine;
 
 let mut engine = Engine::new(0.1);
@@ -142,7 +180,7 @@ let fused = engine.read();
 assert_eq!(fused.value, 17.5);
 ```
 
-```text
+```rust
 use flux_perception::Engine;
 
 let mut engine = Engine::new(0.1); // confidence threshold
@@ -238,17 +276,6 @@ of the fusion; `agreement()` is NaN when there is no usable sensor, meaning
 - No support for non-linear sensor models or calibration curves.
 - No support for sensor-specific noise models or uncertainty propagation.
 
-## Interconnections
-
-`flux-perception` is used by:
-- `flux-navigate` for fused position estimates
-- `flux-compass` for heading and orientation
-- `flux-trust` for trust-weighted sensor confidence
-
-It is a dependency of:
-- `flux-memory` for caching sensor state
-- `flux-evolve` for fitness signal aggregation
-
 ## References
 
 - **Author**: SuperInstance
@@ -262,8 +289,13 @@ It is a dependency of:
 
 ## Goes with
 
-- `flux-navigate` → `flux-perception` → `flux-compass`  
-  Uses fused position estimates to guide heading updates.
+None of these depend on this crate; you pass the numbers across yourself.
+
+- [newest-only](https://github.com/SuperInstance/newest-only): keeps only readings that are recent enough.
+- [flux-compass](https://github.com/SuperInstance/flux-compass): heading and direction. Don't average headings
+  here: 359 and 1 degrees would come out as 180.
+- [flux-trust](https://github.com/SuperInstance/flux-trust): a trust score per source, which can serve as `weight`.
+- [grand-pattern-rs](https://github.com/SuperInstance/grand-pattern-rs): tells you when the combined value is unusual.
 
 ## Help improve / expand
 
